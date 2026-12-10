@@ -1,0 +1,6 @@
+yfinance>=0.2.60
+pandas
+lxml
+requests
+anthropic>=2.20
+numpy
