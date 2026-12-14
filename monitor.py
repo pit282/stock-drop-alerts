@@ -75,7 +75,8 @@ def _parse_tables(text, is_csv, minimum=1):
         df.columns = cols
         df = df.loc[:, ~df.columns.duplicated()]  # a repeated header would break the column lookup
         seen.append(f"{len(df)} rows: {list(df.columns)[:6]}")
-        if any(re.search(r"added|removed|addition|deletion|reason|change", c, re.I) for c in df.columns):
+        # e.g. "Added Ticker" / "Removed Ticker" / "Reason" (but not a "Date added" column)
+        if any(re.search(r"^(added|removed|additions?|deletions?)\b|\bremoved\b|^reason", c, re.I) for c in df.columns):
             continue  # history of joiners/leavers, not today's members
         tcol = next((c for c in df.columns if re.search(r"symbol|ticker|epic", c, re.I)), None)
         if not tcol:
