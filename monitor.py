@@ -65,17 +65,26 @@ def _yahoo_symbol(raw, market):
 def _parse_tables(text, is_csv):
     """Find the constituents table: the largest one with a ticker-like column."""
     tables = [pd.read_csv(io.StringIO(text))] if is_csv else pd.read_html(io.StringIO(text))
-    best = None
+    best, seen = None, []
     for df in tables:
-        cols = [str(c[-1] if isinstance(c, tuple) else c) for c in df.columns]
+        cols = []
+        for c in df.columns:  # flatten two-row headers: ("Symbol", "Symbol") -> "Symbol"
+            parts = c if isinstance(c, tuple) else (c,)
+            cols.append(" ".join(dict.fromkeys(str(x) for x in parts if not str(x).startswith("Unnamed"))))
         df.columns = cols
-        tcol = next((c for c in cols if re.search(r"symbol|ticker|epic", c, re.I)), None)
+        df = df.loc[:, ~df.columns.duplicated()]  # a repeated header would break the column lookup
+        seen.append(f"{len(df)} rows: {list(df.columns)[:6]}")
+        tcol = next((c for c in df.columns if re.search(r"symbol|ticker|epic", c, re.I)), None)
         if not tcol:
             continue
-        ncol = next((c for c in cols if re.search(r"company|security|name|constituent", c, re.I)), tcol)
-        if best is None or len(df) > len(best[0]):
-            best = (df, tcol, ncol)
-    return best
+        ncol = next((c for c in df.columns if c != tcol and re.search(r"company|security|name|constituent", c, re.I)), tcol)
+        good = df[tcol].astype(str).str.fullmatch(r"\s*[A-Za-z0-9][A-Za-z0-9.\-]{0,9}\s*").sum()
+        if best is None or good > best[3]:
+            best = (df, tcol, ncol, good)
+    if best is None:
+        print("  tables seen: " + " | ".join(seen[:8]))
+        return None
+    return best[:3]
 
 
 def get_index(index, state):
@@ -92,7 +101,8 @@ def get_index(index, state):
             tickers = {_yahoo_symbol(t, market): str(n) for t, n in zip(df[tcol], df[ncol])
                        if isinstance(t, str) and t.strip()}
             if len(tickers) < minimum:
-                raise ValueError(f"only {len(tickers)} tickers")
+                raise ValueError(f"only {len(tickers)} tickers in column {tcol!r} "
+                                 f"(table columns: {list(df.columns)[:6]}, first values: {list(df[tcol])[:3]})")
             cache[index] = tickers
             return tickers
         except Exception as e:  # noqa: BLE001
@@ -277,6 +287,11 @@ def check_once(state):
             opens_later = True
     if not open_markets:
         print("Waiting for a market to open" if opens_later else "US and UK markets closed for the day")
+        if os.environ.get("MANUAL_RUN") == "1":  # a manual scan outside hours checks the company lists
+            print("Checking the company lists instead:")
+            for index in config.INDEXES:
+                got = get_index(index, state) if index in INDEXES else {}
+                print(f"  {index}: {len(got)} companies, e.g. {', '.join(list(got)[:5])}")
         return "later" if opens_later else "closed"
     names, prices, today_of, market_of = {}, {}, {}, {}
     for index in config.INDEXES:
