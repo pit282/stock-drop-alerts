@@ -62,8 +62,9 @@ def _yahoo_symbol(raw, market):
     return t
 
 
-def _parse_tables(text, is_csv):
-    """Find the constituents table: the largest one with a ticker-like column."""
+def _parse_tables(text, is_csv, minimum=1):
+    """Find the constituents table: the first one on the page with a ticker column and
+    at least `minimum` ticker-like values, skipping "index changes" tables."""
     tables = [pd.read_csv(io.StringIO(text))] if is_csv else pd.read_html(io.StringIO(text))
     best, seen = None, []
     for df in tables:
@@ -74,11 +75,15 @@ def _parse_tables(text, is_csv):
         df.columns = cols
         df = df.loc[:, ~df.columns.duplicated()]  # a repeated header would break the column lookup
         seen.append(f"{len(df)} rows: {list(df.columns)[:6]}")
+        if any(re.search(r"added|removed|addition|deletion|reason|change", c, re.I) for c in df.columns):
+            continue  # history of joiners/leavers, not today's members
         tcol = next((c for c in df.columns if re.search(r"symbol|ticker|epic", c, re.I)), None)
         if not tcol:
             continue
         ncol = next((c for c in df.columns if c != tcol and re.search(r"company|security|name|constituent", c, re.I)), tcol)
         good = df[tcol].astype(str).str.fullmatch(r"\s*[A-Za-z0-9][A-Za-z0-9.\-]{0,9}\s*").sum()
+        if good >= minimum:
+            return df, tcol, ncol  # the members table comes first on these pages
         if best is None or good > best[3]:
             best = (df, tcol, ncol, good)
     if best is None:
@@ -89,17 +94,20 @@ def _parse_tables(text, is_csv):
 
 def get_index(index, state):
     market, minimum, urls = INDEXES[index]
+    maximum = minimum * 1.6  # a list far bigger than the index means we read the wrong table
     cache = state.setdefault("index_cache", {})
     for url in urls:
         try:
             r = requests.get(url, headers=UA, timeout=20)
             r.raise_for_status()
-            found = _parse_tables(r.text, url.endswith(".csv"))
+            found = _parse_tables(r.text, url.endswith(".csv"), minimum)
             if not found:
                 raise ValueError("no ticker table found")
             df, tcol, ncol = found
             tickers = {_yahoo_symbol(t, market): str(n) for t, n in zip(df[tcol], df[ncol])
                        if isinstance(t, str) and t.strip()}
+            if len(tickers) > maximum:
+                raise ValueError(f"{len(tickers)} tickers is too many for {index}")
             if len(tickers) < minimum:
                 raise ValueError(f"only {len(tickers)} tickers in column {tcol!r} "
                                  f"(table columns: {list(df.columns)[:6]}, first values: {list(df[tcol])[:3]})")
