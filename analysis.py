@@ -166,7 +166,8 @@ def get_headlines(ticker, limit=8):
 
 # ------------------------------------------------------------------ Claude
 SYSTEM = """You write short stock-alert briefings that are read as a phone notification by a \
-private investor in the UK who trades US shares on Trading 212.
+private investor in the UK who trades US and UK shares on Trading 212. UK share prices \
+(tickers ending .L) are in pence.
 
 You are given a stock that has just dropped sharply, exact price statistics, and recent headlines. \
 Use the web_search tool to find out why it is moving today (earnings, guidance, analyst \

@@ -1,8 +1,9 @@
 """
-S&P 500 sharp-drop monitor.
+US + UK sharp-drop monitor (S&P 500, S&P MidCap 400, FTSE 100, FTSE 250 by default).
 
 Each run (every 5 min via GitHub Actions) it:
-  1. downloads today's 5-minute prices for every S&P 500 stock (Yahoo Finance),
+  1. downloads today's 5-minute prices for every stock in each market that is open
+     (Yahoo Finance),
   2. sends a DROPPING alert when a stock is down DAY_DROP_PCT on the day or
      HOUR_DROP_PCT in the last hour,
   3. sends a LEVELLING OUT alert once a dropping stock has made no new low for
@@ -12,9 +13,11 @@ Each run (every 5 min via GitHub Actions) it:
 It remembers what it has already told you in state.json, so you aren't spammed.
 """
 import io
+import re
 import json
 import os
 import sys
+import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -25,6 +28,23 @@ import analysis
 import config
 
 NY = ZoneInfo("America/New_York")
+LONDON = ZoneInfo("Europe/London")
+
+# Trading hours in each market's own time zone (handles UK and US clock changes)
+MARKETS = {
+    "US": {"tz": NY, "open": (9, 30), "close": (16, 0)},
+    "UK": {"tz": LONDON, "open": (8, 0), "close": (16, 30)},
+}
+
+# Index -> (market, minimum plausible size, source pages)
+INDEXES = {
+    "S&P 500": ("US", 450, [
+        "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv",
+        "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"]),
+    "S&P 400": ("US", 350, ["https://en.wikipedia.org/wiki/List_of_S%26P_400_companies"]),
+    "FTSE 100": ("UK", 90, ["https://en.wikipedia.org/wiki/FTSE_100_Index"]),
+    "FTSE 250": ("UK", 200, ["https://en.wikipedia.org/wiki/FTSE_250_Index"]),
+}
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
@@ -32,58 +52,95 @@ UA = {"User-Agent": "Mozilla/5.0 (stock-drop-alerts)"}
 
 
 # ---------------------------------------------------------------- tickers
-def get_sp500_tickers(state):
-    sources = [
-        ("csv", "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv"),
-        ("wiki", "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"),
-    ]
-    for kind, url in sources:
+def _yahoo_symbol(raw, market):
+    t = str(raw).strip().upper().rstrip(".")
+    t = re.sub(r"\s+", "", t)
+    if market == "UK":
+        t = t.removesuffix(".L").replace(".", "-") + ".L"   # BT.A -> BT-A.L
+    else:
+        t = t.replace(".", "-")                             # BRK.B -> BRK-B
+    return t
+
+
+def _parse_tables(text, is_csv):
+    """Find the constituents table: the largest one with a ticker-like column."""
+    tables = [pd.read_csv(io.StringIO(text))] if is_csv else pd.read_html(io.StringIO(text))
+    best = None
+    for df in tables:
+        cols = [str(c[-1] if isinstance(c, tuple) else c) for c in df.columns]
+        df.columns = cols
+        tcol = next((c for c in cols if re.search(r"symbol|ticker|epic", c, re.I)), None)
+        if not tcol:
+            continue
+        ncol = next((c for c in cols if re.search(r"company|security|name|constituent", c, re.I)), tcol)
+        if best is None or len(df) > len(best[0]):
+            best = (df, tcol, ncol)
+    return best
+
+
+def get_index(index, state):
+    market, minimum, urls = INDEXES[index]
+    cache = state.setdefault("index_cache", {})
+    for url in urls:
         try:
             r = requests.get(url, headers=UA, timeout=20)
             r.raise_for_status()
-            if kind == "csv":
-                df = pd.read_csv(io.StringIO(r.text))
-            else:
-                df = pd.read_html(io.StringIO(r.text))[0]
-            col = "Symbol" if "Symbol" in df.columns else df.columns[0]
-            names = dict(zip(df[col], df.get("Security", df.get("Name", df[col]))))
-            tickers = {str(t).strip().replace(".", "-"): str(n) for t, n in names.items()}
-            if len(tickers) > 400:
-                state["tickers_cache"] = tickers
-                return tickers
+            found = _parse_tables(r.text, url.endswith(".csv"))
+            if not found:
+                raise ValueError("no ticker table found")
+            df, tcol, ncol = found
+            tickers = {_yahoo_symbol(t, market): str(n) for t, n in zip(df[tcol], df[ncol])
+                       if isinstance(t, str) and t.strip()}
+            if len(tickers) < minimum:
+                raise ValueError(f"only {len(tickers)} tickers")
+            cache[index] = tickers
+            return tickers
         except Exception as e:  # noqa: BLE001
-            print(f"Ticker list from {kind} failed: {e}")
-    if state.get("tickers_cache"):
-        print("Using cached ticker list")
-        return state["tickers_cache"]
-    sys.exit("Could not get the S&P 500 list")
+            print(f"{index} list from {url} failed: {e}")
+    if index in cache:
+        print(f"Using saved {index} list")
+        return cache[index]
+    print(f"WARNING: skipping {index}, could not get its list")
+    return {}
 
 
 # ---------------------------------------------------------------- prices
-def download_prices(tickers):
+def download_prices(tickers, tz, chunk=250):
     import yfinance as yf
 
-    data = yf.download(
-        list(tickers), period="5d", interval="5m", group_by="ticker",
-        auto_adjust=False, prepost=False, threads=True, progress=False,
-    )
+    tickers = list(tickers)
     out = {}
-    for t in tickers:
+    for i in range(0, len(tickers), chunk):  # smaller batches are kinder to Yahoo
+        part = tickers[i:i + chunk]
         try:
-            df = data[t][["High", "Low", "Close"]].dropna()
-        except KeyError:
+            data = yf.download(
+                part, period="5d", interval="5m", group_by="ticker",
+                auto_adjust=False, prepost=False, threads=True, progress=False,
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"Price download failed for batch {i // chunk + 1}: {e}")
             continue
-        if df.empty:
-            continue
-        df.index = df.index.tz_convert(NY)
-        out[t] = df
+        for t in part:
+            try:
+                df = data[t][["High", "Low", "Close"]].dropna()
+            except KeyError:
+                continue
+            if df.empty:
+                continue
+            df.index = df.index.tz_convert(tz)
+            out[t] = df
     return out
+
+
+def money(ticker, v):
+    """UK shares are quoted in pence on Yahoo, US in dollars."""
+    return f"{v:,.1f}p" if ticker.endswith(".L") else f"${v:,.2f}"
 
 
 # ---------------------------------------------------------------- core logic
 def evaluate(ticker, bars, today, entry):
     """
-    bars: DataFrame (High, Low, Close) of 5-minute bars, NY time, may include earlier days.
+    bars: DataFrame (High, Low, Close) of 5-minute bars in market time, may include earlier days.
     today: date being monitored. entry: this ticker's saved state (dict, mutated).
     Returns a list of (kind, text) events.
     """
@@ -107,7 +164,7 @@ def evaluate(ticker, bars, today, entry):
     def start_watch(kind, why):
         entry.update(status="dropping", watch_start=now.isoformat())
         parts = [why] if why else []
-        parts += [f"day {day_chg:+.1f}%, last hr {hour_chg:+.1f}%", f"${price:,.2f}"]
+        parts += [f"day {day_chg:+.1f}%, last hr {hour_chg:+.1f}%", money(ticker, price)]
         events.append((kind, " | ".join(parts), day_chg, price))
 
     if status is None:
@@ -122,13 +179,13 @@ def evaluate(ticker, bars, today, entry):
         if mins_since_low >= config.LEVEL_OUT_MINUTES:
             off_low = (price / low - 1) * 100
             entry.update(status="levelled", level_low=low)
-            events.append(("level", f"no new low for {int(mins_since_low)} min | low ${low:,.2f}, "
-                                    f"now ${price:,.2f} ({off_low:+.1f}% off low) | day {day_chg:+.1f}%",
+            events.append(("level", f"no new low for {int(mins_since_low)} min | low {money(ticker, low)}, "
+                                    f"now {money(ticker, price)} ({off_low:+.1f}% off low) | day {day_chg:+.1f}%",
                            day_chg, price))
 
     elif status == "levelled":
         if price <= entry["level_low"] * (1 - config.DROP_AGAIN_PCT / 100):
-            start_watch("again", f"broke below ${entry['level_low']:,.2f}")
+            start_watch("again", f"broke below {money(ticker, entry['level_low'])}")
 
     return events
 
@@ -172,64 +229,108 @@ def send_analysis(ticker, name, move_text, price):
 # ---------------------------------------------------------------- main
 def main():
     if os.environ.get("ANALYSE_TICKER"):
-        t = os.environ["ANALYSE_TICKER"].strip().upper().replace(".", "-")
+        raw = os.environ["ANALYSE_TICKER"].strip().upper()
+        # "BARC.L" or "BARC.UK" -> UK share; anything else -> US share
+        t = _yahoo_symbol(raw.removesuffix(".UK"), "UK") if raw.endswith((".L", ".UK")) else _yahoo_symbol(raw, "US")
         import yfinance as yf
         price = float(yf.Ticker(t).history(period="5d")["Close"].iloc[-1])
-        send_analysis(t, t, f"(on-demand check, ${price:,.2f})", price)
+        send_analysis(t, t, f"(on-demand check, {money(t, price)})", price)
         return
     if os.environ.get("SEND_TEST") == "true":
         notify("Stock drop alerts: test", ["If you can read this on your phone, notifications work."],
                "white_check_mark", "default")
         return
-    now_ny = datetime.now(NY)
     state = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
-    if now_ny.weekday() >= 5 or not (9 * 60 + 35 <= now_ny.hour * 60 + now_ny.minute <= 16 * 60 + 10):
-        print("US market closed; nothing to do")
+    # GitHub only starts scheduled runs every hour or so, so each run keeps checking
+    # every CHECK_EVERY_MINUTES itself until both markets close (or LOOP_MINUTES is up).
+    loop_minutes = float(os.environ.get("LOOP_MINUTES", "0"))
+    started = time.monotonic()
+    while True:
+        status = check_once(state)
         with open(STATE_FILE, "w") as f:
             json.dump(state, f)
-        return
+        elapsed = (time.monotonic() - started) / 60
+        if status == "closed" or elapsed + config.CHECK_EVERY_MINUTES > loop_minutes:
+            break
+        wait = config.CHECK_EVERY_MINUTES * 60 - (time.monotonic() - started) % (config.CHECK_EVERY_MINUTES * 60)
+        print(f"\n--- next check in {wait / 60:.1f} min ---", flush=True)
+        time.sleep(wait)
 
-    today = now_ny.date()
-    if state.get("date") != today.isoformat():
-        state["date"] = today.isoformat()
-        state["tickers"] = {}
-        state["analysed"] = []
-        state["analyses_today"] = 0
 
-    names = get_sp500_tickers(state)
-    prices = download_prices(names)
-    print(f"Got prices for {len(prices)} of {len(names)} stocks")
+def check_once(state):
+    """One pass over every open market.
+    Returns "open", "later" (nothing open yet, but a market opens later today) or "closed"."""
+    print(f"\n===== Check at {datetime.now(LONDON):%H:%M} UK time =====", flush=True)
+    day = datetime.now(NY).date().isoformat()  # one alert "day" for both markets
+    if state.get("date") != day:
+        state.update(date=day, tickers={}, analysed=[], analyses_today=0)
 
-    if not any((df.index.date == today).any() for df in prices.values()):
+    # Which markets are open right now? (5 min after the open to 10 min after the close)
+    open_markets, opens_later = {}, False
+    for m, info in MARKETS.items():
+        now = datetime.now(info["tz"])
+        mins = now.hour * 60 + now.minute
+        o, c = info["open"][0] * 60 + info["open"][1], info["close"][0] * 60 + info["close"][1]
+        if now.weekday() < 5 and o + 5 <= mins <= c + 10:
+            open_markets[m] = now.date()
+        elif now.weekday() < 5 and mins < o + 5:
+            opens_later = True
+    if not open_markets:
+        print("Waiting for a market to open" if opens_later else "US and UK markets closed for the day")
+        return "later" if opens_later else "closed"
+    names, prices, today_of, market_of = {}, {}, {}, {}
+    for index in config.INDEXES:
+        if index not in INDEXES:
+            print(f"Unknown index in config.INDEXES: {index!r}")
+            continue
+        market = INDEXES[index][0]
+        if market in open_markets:
+            got = get_index(index, state)
+            print(f"{index}: {len(got)} companies")
+            for t, n in got.items():
+                names.setdefault(t, n)
+                today_of[t] = open_markets[market]
+                market_of[t] = market
+    for m, info in MARKETS.items():
+        mt = [t for t in names if market_of[t] == m]
+        if mt:
+            got = download_prices(mt, info["tz"])
+            print(f"{m}: got prices for {len(got)} of {len(mt)} stocks")
+            prices.update(got)
+    run_alerts(state, names, prices, today_of)
+    return "open"
+
+
+def run_alerts(state, names, prices, today_of):
+    if not any((df.index.date == today_of[t]).any() for t, df in prices.items()):
         print("No trading today (holiday?)")
-    else:
-        drops, levels, agains, to_analyse = [], [], [], []
-        for t, bars in prices.items():
-            entry = state["tickers"].setdefault(t, {})
-            for kind, text, day_chg, price in evaluate(t, bars, today, entry):
-                {"drop": drops, "level": levels, "again": agains}[kind].append(fmt(t, names, text))
-                if kind in ("drop", "again"):
-                    to_analyse.append((day_chg, t, text, price))
-            if not entry:
-                del state["tickers"][t]
+        return
+    drops, levels, agains, to_analyse = [], [], [], []
+    for t, bars in prices.items():
+        entry = state["tickers"].setdefault(t, {})
+        for kind, text, day_chg, price in evaluate(t, bars, today_of[t], entry):
+            {"drop": drops, "level": levels, "again": agains}[kind].append(fmt(t, names, text))
+            if kind in ("drop", "again"):
+                to_analyse.append((day_chg, t, text, price))
+        if not entry:
+            del state["tickers"][t]
 
-        notify(f"Sharp drop: {len(drops)} stock(s)", drops, "chart_with_downwards_trend", "high")
-        notify(f"Dropping again: {len(agains)} stock(s)", agains, "warning", "high")
-        notify(f"Levelling out: {len(levels)} stock(s)", levels, "pause_button", "default")
+    notify(f"Sharp drop: {len(drops)} stock(s)", drops, "chart_with_downwards_trend", "high")
+    notify(f"Dropping again: {len(agains)} stock(s)", agains, "warning", "high")
+    notify(f"Levelling out: {len(levels)} stock(s)", levels, "pause_button", "default")
 
-        if config.ANALYSE_DROPS:
-            done = state.get("analyses_today", 0)
-            room = min(config.MAX_ANALYSES_PER_RUN, config.MAX_ANALYSES_PER_DAY - done)
-            for day_chg, t, text, price in sorted(to_analyse)[:max(room, 0)]:
-                # one deep dive per stock per day, unless it's dropping again
-                if t in state.setdefault("analysed", []) and "broke below" not in text:
-                    continue
-                send_analysis(t, names.get(t, t), text, price)
-                state["analysed"].append(t)
-                state["analyses_today"] = state.get("analyses_today", 0) + 1
-
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f)
+    if config.ANALYSE_DROPS:
+        sent = 0
+        for day_chg, t, text, price in sorted(to_analyse):  # biggest fallers first
+            if sent >= config.MAX_ANALYSES_PER_RUN or state.get("analyses_today", 0) >= config.MAX_ANALYSES_PER_DAY:
+                break
+            # one deep dive per stock per day, unless it's dropping again
+            if t in state.setdefault("analysed", []) and "broke below" not in text:
+                continue
+            sent += 1
+            send_analysis(t, names.get(t, t), text, price)
+            state["analysed"].append(t)
+            state["analyses_today"] = state.get("analyses_today", 0) + 1
 
 
 if __name__ == "__main__":

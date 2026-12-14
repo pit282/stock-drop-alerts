@@ -2,9 +2,11 @@ name: Stock drop monitor
 
 on:
   schedule:
-    # Every 5 min (at :02, :07, ... to dodge GitHub's busy top-of-hour), Mon-Fri, 13:00-21:59 UTC (covers US market hours all year;
-    # the script itself skips runs when the market is closed)
-    - cron: "2-59/5 13-21 * * 1-5"
+    # GitHub starts scheduled runs late and only every hour or so, so each run
+    # keeps checking every 5 minutes itself until both markets close (max ~5h50m).
+    # Hourly starts from 07:00 to 21:00 UTC make sure one is always going during
+    # UK (08:00-16:30 London) and US (09:30-16:00 New York) hours.
+    - cron: "7 7-21 * * 1-5"
   workflow_dispatch:      # lets you click "Run workflow" to test it
     inputs:
       send_test:
@@ -12,18 +14,19 @@ on:
         type: boolean
         default: true
       analyse_ticker:
-        description: "Or: send me a deep dive for this ticker now (e.g. AAPL)"
+        description: "Or: send me a deep dive for this ticker now (e.g. AAPL, or BARC.L for UK)"
         type: string
         default: ""
 
 concurrency:
-  group: monitor
+  # Scheduled runs queue behind each other; manual test runs go straight away
+  group: monitor-${{ github.event_name }}
   cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +50,8 @@ jobs:
           SEND_TEST: ${{ inputs.send_test }}
           ANALYSE_TICKER: ${{ inputs.analyse_ticker }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Scheduled runs keep checking for up to 345 min; manual runs check once
+          LOOP_MINUTES: ${{ github.event_name == 'schedule' && '345' || '0' }}
 
       - uses: actions/cache/save@v4
         if: always()
