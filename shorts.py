@@ -144,9 +144,22 @@ def find_companies(products, raw):
             for ys in by_name.values()}
 
 
-def extra_companies(state):
-    """Companies with a T212 short product, found on the last refresh: {yahoo_ticker: name}."""
-    return state.get("t212_shorts", {}).get("extras", {})
+def extra_companies(state, names):
+    """Companies with a T212 short product that aren't already watched: {yahoo_ticker: name}.
+    Skips another listing of a company already covered (e.g. Barclays' US shares when
+    BARC.L is watched, or an old ticker like FB for Meta), judged by sharing a product."""
+    cache = state.get("t212_shorts", {})
+    products = cache.get("products", [])
+    covered = {p["name"] for ps in match(products, names).values() for p in ps}
+    out = {}
+    for t, n in sorted(cache.get("extras", {}).items()):
+        if t in names:
+            continue
+        mine = {p["name"] for ps in match(products, {t: n}).values() for p in ps}
+        if mine and not (mine & covered):
+            out[t] = n
+            covered |= mine
+    return out
 
 
 def short_products(state, names, verbose=False):

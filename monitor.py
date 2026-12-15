@@ -324,7 +324,7 @@ def check_once(state):
                 state["t212_shorts"].pop("date", None)  # refresh the list on a manual check
                 found = shorts.short_products(state, everyone, verbose=True)
                 if config.WATCH_ALL_SHORTABLE:
-                    extra = {t: n for t, n in shorts.extra_companies(state).items() if t not in everyone}
+                    extra = shorts.extra_companies(state, everyone)
                     print(f"  {EXTRA}: {len(extra)} more companies watched: "
                           + ", ".join(f"{t} ({n})" for t, n in sorted(extra.items())))
                     everyone.update(extra)
@@ -332,17 +332,6 @@ def check_once(state):
                     found = shorts.short_products(state, everyone)
         return "later" if opens_later else "closed"
     names, prices, today_of, market_of = {}, {}, {}, {}
-    if not UP and config.SHORT_ALERTS and config.WATCH_ALL_SHORTABLE:
-        shorts.refresh(state)
-        extras = shorts.extra_companies(state)
-        for t, n in extras.items():  # added after the indexes, so index names win
-            market = "UK" if t.endswith(".L") else "US"
-            if market in open_markets:
-                today_of.setdefault(t, open_markets[market])
-                market_of.setdefault(t, market)
-        extra_names = {t: n for t, n in extras.items() if t in market_of}
-    else:
-        extra_names = {}
     for index in config.INDEXES:
         if index not in INDEXES:
             print(f"Unknown index in config.INDEXES: {index!r}")
@@ -355,7 +344,14 @@ def check_once(state):
                 names.setdefault(t, n)
                 today_of[t] = open_markets[market]
                 market_of[t] = market
-    new = {t: n for t, n in extra_names.items() if t not in names}
+    new = {}
+    if not UP and config.SHORT_ALERTS and config.WATCH_ALL_SHORTABLE:
+        shorts.refresh(state)
+        for t, n in shorts.extra_companies(state, names).items():
+            market = "UK" if t.endswith(".L") else "US"
+            if market in open_markets:
+                new[t] = n
+                today_of[t], market_of[t] = open_markets[market], market
     if new:
         print(f"{EXTRA}: {len(new)} more companies, e.g. {', '.join(list(new)[:6])}")
         names.update(new)
