@@ -62,6 +62,7 @@ def match(products, names, unmatched=None):
             continue
         if unmatched is not None:
             unmatched.add(u)
+        original = u
         if u in ALIASES:
             if ALIASES[u] is None:
                 continue
@@ -85,7 +86,7 @@ def match(products, names, unmatched=None):
         # one company (or its share classes, e.g. GOOGL/GOOG); ambiguous -> skip rather than guess
         if hits and len({tuple(companies[t]) for t in hits}) == 1:
             if unmatched is not None:
-                unmatched.discard(u)
+                unmatched.discard(original)
             for t in hits:
                 if all(q["name"] != p["name"] for q in out.get(t, [])):  # same product in GBP/USD/EUR
                     out.setdefault(t, []).append(p)
