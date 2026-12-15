@@ -27,6 +27,9 @@ NOT_A_COMPANY = re.compile(r"\b(nasdaq|s ?and ?p|s&p|ftse|dax|stoxx|euro|msci|ru
 JUNK = re.compile(r"\b(leverage shares|graniteshares|wisdomtree|boost|direxion|proshares|tradr|"
                   r"etp|etc|etn|etf|ucits|daily|leveraged|tracker|securities|acc|dist|usd|gbp|eur|"
                   r"short|inverse|bear|x)\b|[-+]?\d+(\.\d+)?x\b|\(.*?\)", re.I)
+# Brand names that differ from the listed company name (None = never match)
+ALIASES = {"disney": "walt disney", "google": "alphabet", "facebook": "meta platforms",
+           "square": None, "jd com": None}
 STOP = {"inc", "corp", "corporation", "co", "company", "plc", "ltd", "limited", "holdings", "holding",
         "group", "class", "the", "sa", "nv", "se", "ag", "a", "b", "c", "and"}
 
@@ -59,19 +62,18 @@ def match(products, names, unmatched=None):
             continue
         if unmatched is not None:
             unmatched.add(u)
+        if u in ALIASES:
+            if ALIASES[u] is None:
+                continue
+            u = ALIASES[u]
         uw = u.split()
-
-        def contains(cw, words):  # words appear together, in order, in the company name
-            return any(cw[i:i + len(words)] == words for i in range(len(cw) - len(words) + 1))
 
         rules = [
             # 1. "Meta" -> Meta Platforms: the name starts with the product's words
             lambda: [t for t, cw in companies.items() if cw and cw[:len(uw)] == uw],
             # 2. "Broadcom AVGO", "Facebook META", "TSLA": a word is the stock's ticker
             lambda: [plain[uw[-1]]] if uw[-1] in plain and len(uw[-1]) >= 2 else [],
-            # 3. "Disney" -> Walt Disney: the words appear inside the name
-            lambda: [t for t, cw in companies.items() if contains(cw, uw)],
-            # 4. "Exxon" -> ExxonMobil: one distinctive word starts the name
+            # 3. "Exxon" -> ExxonMobil: one distinctive word starts the name
             lambda: [t for t, cw in companies.items() if len(uw) == 1 and len(uw[0]) >= 5 and cw
                      and cw[0].startswith(uw[0])],
         ]
