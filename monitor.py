@@ -319,8 +319,9 @@ def check_once(state):
                 everyone.update(got)
                 print(f"  {index}: {len(got)} companies, e.g. {', '.join(list(got)[:5])}")
             if not UP and config.SHORT_ALERTS:
-                state.get("t212_shorts", {}).pop("logged", None)
-                shorts.short_products(state, everyone)
+                state.setdefault("t212_shorts", {}).pop("logged", None)
+                state["t212_shorts"].pop("date", None)  # refresh the list on a manual check
+                shorts.short_products(state, everyone, verbose=True)
         return "later" if opens_later else "closed"
     names, prices, today_of, market_of = {}, {}, {}, {}
     for index in config.INDEXES:

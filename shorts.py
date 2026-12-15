@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 import requests
 
 # Words that show a product is short / inverse
-SHORT_RE = re.compile(r"\b(short|inverse|bear)\b|(?<![\w.])-\s?\d+(\.\d+)?x\b", re.I)
+SHORT_RE = re.compile(r"\b(short|inverse)\b|(?<![\w.])-\s?\d+(\.\d+)?x\b", re.I)
 # "Short" that isn't a bet against a company
 NOT_A_SHORT = re.compile(r"short[- ]?(term|dated|duration|maturity)|treasur|\bbonds?\b|\bgilts?\b|"
                          r"\bcredit\b|\byield\b|government|corporate", re.I)
@@ -47,7 +47,7 @@ def underlying_of(product_name):
     return " ".join(words)
 
 
-def match(products, names):
+def match(products, names, unmatched=None):
     """products: [{name, ticker, short_name}], names: {yahoo_ticker: company name}
     -> {yahoo_ticker: [product, ...]}"""
     companies = {t: _norm(n) for t, n in names.items()}
@@ -57,14 +57,19 @@ def match(products, names):
         u = underlying_of(p["name"])
         if not u:
             continue
+        if unmatched is not None:
+            unmatched.add(u)
         uw = u.split()
         hits = [t for t, cw in companies.items() if cw and cw[:len(uw)] == uw]
         if not hits and len(uw) == 1 and uw[0] in plain:      # product named by ticker
             hits = [plain[uw[0]]]
         # one company (or its share classes, e.g. GOOGL/GOOG); ambiguous -> skip rather than guess
         if hits and len({tuple(companies[t]) for t in hits}) == 1:
+            if unmatched is not None:
+                unmatched.discard(u)
             for t in hits:
-                out.setdefault(t, []).append(p)
+                if all(q["name"] != p["name"] for q in out.get(t, [])):  # same product in GBP/USD/EUR
+                    out.setdefault(t, []).append(p)
     return out
 
 
@@ -87,7 +92,7 @@ def _fetch_instruments():
     return None
 
 
-def short_products(state, names):
+def short_products(state, names, verbose=False):
     """{yahoo_ticker: [products]} for the monitored companies; refreshed once a day."""
     cache = state.setdefault("t212_shorts", {})
     today = datetime.now(timezone.utc).date().isoformat()
@@ -108,12 +113,16 @@ def short_products(state, names):
             cache["failed_at"] = now
             if not os.environ.get("T212_API_KEY"):
                 print("No T212_API_KEY secret, so no SHORTABLE alerts (normal drop alerts still work)")
-    found = match(cache.get("products", []), names)
+    unmatched = set() if verbose else None
+    found = match(cache.get("products", []), names, unmatched)
     if cache.get("logged") != today:
         cache["logged"] = today
         print(f"Short products on Trading 212 for {len(found)} monitored companies:")
         for t, ps in sorted(found.items()):
             print(f"  {t}: " + "; ".join(p["name"] for p in ps))
+        if verbose:
+            print(f"Single-company shorts not matched to a monitored company ({len(unmatched)}): "
+                  + ", ".join(sorted(unmatched)))
     return found
 
 
