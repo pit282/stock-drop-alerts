@@ -1,5 +1,5 @@
 """
-Deep-dive for a stock that just triggered a drop alert:
+Deep-dive for a stock that just triggered a drop (or, in the rise monitor, a rise) alert:
   - pattern statistics over 1, 3 and 6 months (calculated here, exact and free)
   - recent headlines from Yahoo Finance
   - optional: Claude searches the news and writes a summary + its view
@@ -13,6 +13,8 @@ import numpy as np
 import pandas as pd
 
 import config
+
+UP = os.environ.get("DIRECTION", "down").lower() == "up"
 
 MODEL = "claude-opus-5-5"
 
@@ -75,7 +77,8 @@ def compute_stats(daily, price):
     s["six_month_low"] = round(float(six.min()), 2)
     s["below_6m_high_pct"] = round((price / six.max() - 1) * 100, 1)
     s["above_6m_low_pct"] = round((price / six.min() - 1) * 100, 1)
-    s["new_6m_low"] = price <= six.iloc[:-1].min()
+    s["new_6m_low"] = bool(price <= six.iloc[:-1].min())
+    s["new_6m_high"] = bool(price >= six.iloc[:-1].max())
 
     rets = close.pct_change().dropna()
     s["volatility_1m_pct"] = round(float(rets.iloc[-21:].std() * math.sqrt(252) * 100), 0)
@@ -94,7 +97,7 @@ def compute_stats(daily, price):
 
     # How did this stock behave after its previous big one-day falls?
     big = rets.iloc[-127:-1]
-    big = big[big <= -0.04]
+    big = big[big >= 0.04] if UP else big[big <= -0.04]
     after5, after20 = [], []
     for day in big.index:
         i = close.index.get_loc(day)
@@ -102,7 +105,7 @@ def compute_stats(daily, price):
             after5.append(close.iloc[i + 5] / close.iloc[i] - 1)
         if i + 20 < len(close) - 1:
             after20.append(close.iloc[i + 20] / close.iloc[i] - 1)
-    s["previous_4pct_drop_days_6m"] = len(big)
+    s["previous_4pct_move_days_6m"] = len(big)
     if after5:
         s["avg_return_5d_after_those"] = round(float(np.mean(after5)) * 100, 1)
         s["share_higher_5d_after"] = f"{sum(a > 0 for a in after5)}/{len(after5)}"
@@ -118,10 +121,16 @@ def lean_from_stats(s):
     score += 1 if s["windows"]["3m"]["return_pct"] > 0 else -1
     score += 1 if s.get("vs_ma200_pct", 0) > 0 else -1
     score += 1 if s.get("vs_ma50_pct", 0) > 0 else -1
-    if score >= 2:
-        return "Longer-term trend still UP; this looks like a drop within an uptrend"
-    if score <= -2:
-        return "Trend is DOWN on most measures; this drop extends a decline"
+    if UP:
+        if score >= 2:
+            return "Trend is UP on most measures; this rise extends an advance"
+        if score <= -2:
+            return "Longer-term trend still DOWN; this looks like a bounce within a downtrend"
+    else:
+        if score >= 2:
+            return "Longer-term trend still UP; this looks like a drop within an uptrend"
+        if score <= -2:
+            return "Trend is DOWN on most measures; this drop extends a decline"
     return "MIXED: no clear trend either way"
 
 
@@ -131,11 +140,12 @@ def stats_text(s):
              f"3m {w['3m']['return_pct']:+.1f}% ({w['3m']['shape']}), "
              f"6m {w['6m']['return_pct']:+.1f}% ({w['6m']['shape']})"]
     ma = ", ".join(f"{s[k]:+.1f}% vs {k[5:-4]}-day avg" for k in ("vs_ma50_pct", "vs_ma200_pct") if k in s)
-    lines.append(f"{ma}; RSI {s['rsi14']:.0f}" + (" (oversold)" if s["rsi14"] < 30 else ""))
+    lines.append(f"{ma}; RSI {s['rsi14']:.0f}" + (" (oversold)" if s["rsi14"] < 30 else " (overbought)" if s["rsi14"] > 70 else ""))
     lines.append(f"{s['below_6m_high_pct']:+.1f}% from 6m high, {s['above_6m_low_pct']:+.1f}% above 6m low"
-                 + (" - NEW 6-MONTH LOW" if s["new_6m_low"] else ""))
+                 + (" - NEW 6-MONTH LOW" if s["new_6m_low"] else "")
+                 + (" - NEW 6-MONTH HIGH" if s.get("new_6m_high") else ""))
     if s.get("avg_return_5d_after_those") is not None:
-        lines.append(f"After its {s['previous_4pct_drop_days_6m']} other 4%+ drop day(s) in 6m: "
+        lines.append(f"After its {s['previous_4pct_move_days_6m']} other 4%+ {'rise' if UP else 'drop'} day(s) in 6m: "
                      f"avg {s['avg_return_5d_after_those']:+.1f}% 5 days later "
                      f"(higher {s['share_higher_5d_after']} times)")
     return "\n".join(lines)
@@ -169,9 +179,10 @@ SYSTEM = """You write short stock-alert briefings that are read as a phone notif
 private investor in the UK who trades US and UK shares on Trading 212. UK share prices \
 (tickers ending .L) are in pence.
 
-You are given a stock that has just dropped sharply, exact price statistics, and recent headlines. \
-Use the web_search tool to find out why it is moving today (earnings, guidance, analyst \
-downgrades, legal or regulatory news, sector or market-wide moves). Prefer reports from the last \
+You are given a stock that has just moved sharply (see "Today's move"), exact price statistics, \
+and recent headlines. \
+Use the web_search tool to find out why it is moving today (earnings, guidance, analyst upgrades or \
+downgrades, takeover bids, legal or regulatory news, sector or market-wide moves). Prefer reports from the last \
 48 hours, and say so plainly if you cannot find a clear reason.
 
 Reply with only the briefing, in plain text with no markdown, under 1,100 characters, in exactly \

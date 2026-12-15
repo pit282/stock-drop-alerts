@@ -11,6 +11,9 @@ Each run (every 5 min via GitHub Actions) it:
   4. sends a DROPPING AGAIN alert if a levelled-out stock then breaks DROP_AGAIN_PCT
      below the low it levelled at.
 It remembers what it has already told you in state.json, so you aren't spammed.
+
+With DIRECTION=up (the separate "Stock rise monitor" workflow) it does the mirror image:
+SHARP RISE, TOPPING OUT (no new high for TOP_OUT_MINUTES) and RISING AGAIN alerts.
 """
 import io
 import re
@@ -47,6 +50,14 @@ INDEXES = {
 }
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
+UP = os.environ.get("DIRECTION", "down").lower() == "up"
+SIGN = 1 if UP else -1  # +1 watches for rises, -1 for drops
+if UP:
+    DAY_PCT, HOUR_PCT = config.DAY_RISE_PCT, config.HOUR_RISE_PCT
+    PAUSE_MINUTES, AGAIN_PCT, ANALYSE = config.TOP_OUT_MINUTES, config.RISE_AGAIN_PCT, config.ANALYSE_RISES
+else:
+    DAY_PCT, HOUR_PCT = config.DAY_DROP_PCT, config.HOUR_DROP_PCT
+    PAUSE_MINUTES, AGAIN_PCT, ANALYSE = config.LEVEL_OUT_MINUTES, config.DROP_AGAIN_PCT, config.ANALYSE_DROPS
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 UA = {"User-Agent": "Mozilla/5.0 (stock-drop-alerts)"}
 
@@ -181,30 +192,33 @@ def evaluate(ticker, bars, today, entry):
     events = []
 
     def start_watch(kind, why):
-        entry.update(status="dropping", watch_start=now.isoformat())
+        entry.update(status="moving", watch_start=now.isoformat())
         parts = [why] if why else []
         parts += [f"day {day_chg:+.1f}%, last hr {hour_chg:+.1f}%", money(ticker, price)]
         events.append((kind, " | ".join(parts), day_chg, price))
 
+    word = "high" if UP else "low"
     if status is None:
-        if day_chg <= -config.DAY_DROP_PCT or hour_chg <= -config.HOUR_DROP_PCT:
-            start_watch("drop", "")
+        if SIGN * day_chg >= DAY_PCT or SIGN * hour_chg >= HOUR_PCT:
+            start_watch("move", "")
 
-    elif status == "dropping":
+    elif status in ("moving", "dropping"):  # "dropping" = state saved by older versions
         since = today_bars[today_bars.index >= pd.Timestamp(entry["watch_start"])]
-        low_idx = since["Low"].idxmin()
-        low = float(since["Low"].min())
-        mins_since_low = (now - low_idx).total_seconds() / 60
-        if mins_since_low >= config.LEVEL_OUT_MINUTES:
-            off_low = (price / low - 1) * 100
-            entry.update(status="levelled", level_low=low)
-            events.append(("level", f"no new low for {int(mins_since_low)} min | low {money(ticker, low)}, "
-                                    f"now {money(ticker, price)} ({off_low:+.1f}% off low) | day {day_chg:+.1f}%",
+        col = since["High"] if UP else since["Low"]
+        ext_idx = col.idxmax() if UP else col.idxmin()
+        ext = float(col.max() if UP else col.min())
+        mins_since = (now - ext_idx).total_seconds() / 60
+        if mins_since >= PAUSE_MINUTES:
+            off = (price / ext - 1) * 100
+            entry.update(status="levelled", level=ext)
+            events.append(("pause", f"no new {word} for {int(mins_since)} min | {word} {money(ticker, ext)}, "
+                                    f"now {money(ticker, price)} ({off:+.1f}% off {word}) | day {day_chg:+.1f}%",
                            day_chg, price))
 
     elif status == "levelled":
-        if price <= entry["level_low"] * (1 - config.DROP_AGAIN_PCT / 100):
-            start_watch("again", f"broke below {money(ticker, entry['level_low'])}")
+        level = entry.get("level", entry.get("level_low"))
+        if SIGN * (price / level - 1) * 100 >= AGAIN_PCT:
+            start_watch("again", f"broke {'above' if UP else 'below'} {money(ticker, level)}")
 
     return events
 
@@ -256,7 +270,7 @@ def main():
         send_analysis(t, t, f"(on-demand check, {money(t, price)})", price)
         return
     if os.environ.get("SEND_TEST") == "true":
-        notify("Stock drop alerts: test", ["If you can read this on your phone, notifications work."],
+        notify(f"Stock {'rise' if UP else 'drop'} alerts: test", ["If you can read this on your phone, notifications work."],
                "white_check_mark", "default")
         return
     state = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
@@ -329,27 +343,32 @@ def run_alerts(state, names, prices, today_of):
     if not any((df.index.date == today_of[t]).any() for t, df in prices.items()):
         print("No trading today (holiday?)")
         return
-    drops, levels, agains, to_analyse = [], [], [], []
+    moves, pauses, agains, to_analyse = [], [], [], []
     for t, bars in prices.items():
         entry = state["tickers"].setdefault(t, {})
         for kind, text, day_chg, price in evaluate(t, bars, today_of[t], entry):
-            {"drop": drops, "level": levels, "again": agains}[kind].append(fmt(t, names, text))
-            if kind in ("drop", "again"):
-                to_analyse.append((day_chg, t, text, price))
+            {"move": moves, "pause": pauses, "again": agains}[kind].append(fmt(t, names, text))
+            if kind in ("move", "again"):
+                to_analyse.append((-SIGN * day_chg, t, text, price, kind))
         if not entry:
             del state["tickers"][t]
 
-    notify(f"Sharp drop: {len(drops)} stock(s)", drops, "chart_with_downwards_trend", "high")
-    notify(f"Dropping again: {len(agains)} stock(s)", agains, "warning", "high")
-    notify(f"Levelling out: {len(levels)} stock(s)", levels, "pause_button", "default")
+    if UP:
+        notify(f"Sharp rise: {len(moves)} stock(s)", moves, "chart_with_upwards_trend", "high")
+        notify(f"Rising again: {len(agains)} stock(s)", agains, "rocket", "high")
+        notify(f"Topping out: {len(pauses)} stock(s)", pauses, "pause_button", "default")
+    else:
+        notify(f"Sharp drop: {len(moves)} stock(s)", moves, "chart_with_downwards_trend", "high")
+        notify(f"Dropping again: {len(agains)} stock(s)", agains, "warning", "high")
+        notify(f"Levelling out: {len(pauses)} stock(s)", pauses, "pause_button", "default")
 
-    if config.ANALYSE_DROPS:
+    if ANALYSE:
         sent = 0
-        for day_chg, t, text, price in sorted(to_analyse):  # biggest fallers first
+        for _, t, text, price, kind in sorted(to_analyse):  # biggest movers first
             if sent >= config.MAX_ANALYSES_PER_RUN or state.get("analyses_today", 0) >= config.MAX_ANALYSES_PER_DAY:
                 break
-            # one deep dive per stock per day, unless it's dropping again
-            if t in state.setdefault("analysed", []) and "broke below" not in text:
+            # one deep dive per stock per day, unless it's moving again
+            if t in state.setdefault("analysed", []) and kind != "again":
                 continue
             sent += 1
             send_analysis(t, names.get(t, t), text, price)

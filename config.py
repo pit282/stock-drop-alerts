@@ -28,3 +28,10 @@ AI_ANALYSIS = False         # True = Claude searches the news and gives its view
 AI_MAX_SEARCHES = 3         # web searches Claude may run per stock
 MAX_ANALYSES_PER_RUN = 3    # biggest fallers first; caps time and cost on a market-wide sell-off
 MAX_ANALYSES_PER_DAY = 12   # hard daily cap (roughly $0.10-0.25 each with AI on)
+
+# ---- Rise monitor: the separate "Stock rise monitor" workflow (same companies) ----
+DAY_RISE_PCT = 5.0        # alert if a stock is up this much vs yesterday's close
+HOUR_RISE_PCT = 3.0       # ...or up this much within the last 60 minutes
+TOP_OUT_MINUTES = 30      # "topping out" = no new high for this many minutes
+RISE_AGAIN_PCT = 2.0      # after topping out, alert again if it climbs this far above that high
+ANALYSE_RISES = True      # send the free deep dive after each rise alert too

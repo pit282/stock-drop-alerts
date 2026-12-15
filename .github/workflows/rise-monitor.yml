@@ -1,0 +1,67 @@
+name: Stock rise monitor
+# The mirror image of the drop monitor: alerts when shares jump. Turn it on or off on its
+# own in the Actions tab (Stock rise monitor -> "..." -> Disable / Enable workflow).
+
+on:
+  schedule:
+    # GitHub starts scheduled runs late and only every hour or so, so each run
+    # keeps checking every 5 minutes itself until both markets close (max ~5h50m).
+    # Hourly starts from 07:00 to 21:00 UTC make sure one is always going during
+    # UK (08:00-16:30 London) and US (09:30-16:00 New York) hours.
+    - cron: "7 7-21 * * 1-5"
+    # GitHub often skips the early hourly starts, so try every 15 min before the UK open too
+    - cron: "22,37,52 7-8 * * 1-5"
+  workflow_dispatch:      # lets you click "Run workflow" to test it
+    inputs:
+      send_test:
+        description: "Just send a test notification to my phone"
+        type: boolean
+        default: true
+      analyse_ticker:
+        description: "Or: send me a deep dive for this ticker now (e.g. AAPL, or BARC.L for UK)"
+        type: string
+        default: ""
+
+concurrency:
+  # Scheduled runs queue behind each other; every manual run goes straight away
+  group: ${{ github.event_name == 'schedule' && 'rise-schedule' || format('rise-manual-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # Remember which rise alerts were already sent today (kept apart from the drop monitor)
+      - uses: actions/cache/restore@v4
+        with:
+          path: rise-state.json
+          key: rise-state-${{ github.run_id }}
+          restore-keys: rise-state-
+
+      - run: python monitor.py
+        env:
+          DIRECTION: up
+          STATE_FILE: rise-state.json
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          SEND_TEST: ${{ inputs.send_test }}
+          ANALYSE_TICKER: ${{ inputs.analyse_ticker }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Scheduled runs keep checking for up to 345 min; manual runs check once
+          LOOP_MINUTES: ${{ github.event_name == 'schedule' && '345' || '0' }}
+          MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: rise-state.json
+          key: rise-state-${{ github.run_id }}
