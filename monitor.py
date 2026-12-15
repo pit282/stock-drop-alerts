@@ -29,6 +29,7 @@ import requests
 
 import analysis
 import config
+import shorts
 
 NY = ZoneInfo("America/New_York")
 LONDON = ZoneInfo("Europe/London")
@@ -343,11 +344,17 @@ def run_alerts(state, names, prices, today_of):
     if not any((df.index.date == today_of[t]).any() for t, df in prices.items()):
         print("No trading today (holiday?)")
         return
-    moves, pauses, agains, to_analyse = [], [], [], []
+    moves, pauses, agains, to_analyse, shortable = [], [], [], [], []
+    can_short = shorts.short_products(state, names) if (not UP and config.SHORT_ALERTS) else {}
     for t, bars in prices.items():
         entry = state["tickers"].setdefault(t, {})
         for kind, text, day_chg, price in evaluate(t, bars, today_of[t], entry):
-            {"move": moves, "pause": pauses, "again": agains}[kind].append(fmt(t, names, text))
+            if kind in ("move", "again") and t in can_short:
+                # its own notification: a falling stock you can short on Trading 212
+                label = "falling again" if kind == "again" else "falling"
+                shortable.append(f"{fmt(t, names, text)} ({label})\n  Short on T212: {shorts.describe(can_short[t])}")
+            else:
+                {"move": moves, "pause": pauses, "again": agains}[kind].append(fmt(t, names, text))
             if kind in ("move", "again"):
                 to_analyse.append((-SIGN * day_chg, t, text, price, kind))
         if not entry:
@@ -358,6 +365,7 @@ def run_alerts(state, names, prices, today_of):
         notify(f"Rising again: {len(agains)} stock(s)", agains, "rocket", "high")
         notify(f"Topping out: {len(pauses)} stock(s)", pauses, "pause_button", "default")
     else:
+        notify(f"SHORTABLE drop: {len(shortable)} stock(s)", shortable, "bear,rotating_light", "urgent")
         notify(f"Sharp drop: {len(moves)} stock(s)", moves, "chart_with_downwards_trend", "high")
         notify(f"Dropping again: {len(agains)} stock(s)", agains, "warning", "high")
         notify(f"Levelling out: {len(pauses)} stock(s)", pauses, "pause_button", "default")

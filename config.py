@@ -20,6 +20,10 @@ DROP_AGAIN_PCT = 2.0      # after levelling out, alert again if it falls this fa
 
 CHECK_EVERY_MINUTES = 5   # how often each run re-checks prices
 
+# Drops in stocks that have a short/inverse product on Trading 212 get their own,
+# louder notification naming the product. Needs the T212_API_KEY secret (read-only key).
+SHORT_ALERTS = True
+
 MAX_LINES_PER_NOTIFICATION = 25   # stops one market-wide sell-off from sending a giant message
 
 # ---- Deep-dive after each drop alert ----
