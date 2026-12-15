@@ -28,11 +28,11 @@ JUNK = re.compile(r"\b(leverage shares|graniteshares|wisdomtree|boost|direxion|p
                   r"etp|etc|etn|etf|ucits|daily|leveraged|tracker|securities|acc|dist|usd|gbp|eur|"
                   r"short|inverse|bear|x)\b|[-+]?\d+(\.\d+)?x\b|\(.*?\)", re.I)
 STOP = {"inc", "corp", "corporation", "co", "company", "plc", "ltd", "limited", "holdings", "holding",
-        "group", "class", "the", "sa", "nv", "se", "ag", "com", "a", "b", "c", "and"}
+        "group", "class", "the", "sa", "nv", "se", "ag", "a", "b", "c", "and"}
 
 
 def _norm(name):
-    name = re.sub(r"[^a-z0-9 ]", " ", str(name).lower().replace("&", " and ").replace(".com", ""))
+    name = re.sub(r"[^a-z0-9 ]", " ", str(name).lower().replace("&", " and "))
     return [w for w in name.split() if w not in STOP]
 
 
@@ -60,9 +60,26 @@ def match(products, names, unmatched=None):
         if unmatched is not None:
             unmatched.add(u)
         uw = u.split()
-        hits = [t for t, cw in companies.items() if cw and cw[:len(uw)] == uw]
-        if not hits and len(uw) == 1 and uw[0] in plain:      # product named by ticker
-            hits = [plain[uw[0]]]
+
+        def contains(cw, words):  # words appear together, in order, in the company name
+            return any(cw[i:i + len(words)] == words for i in range(len(cw) - len(words) + 1))
+
+        rules = [
+            # 1. "Meta" -> Meta Platforms: the name starts with the product's words
+            lambda: [t for t, cw in companies.items() if cw and cw[:len(uw)] == uw],
+            # 2. "Broadcom AVGO", "Facebook META", "TSLA": a word is the stock's ticker
+            lambda: [plain[uw[-1]]] if uw[-1] in plain and len(uw[-1]) >= 2 else [],
+            # 3. "Disney" -> Walt Disney: the words appear inside the name
+            lambda: [t for t, cw in companies.items() if contains(cw, uw)],
+            # 4. "Exxon" -> ExxonMobil: one distinctive word starts the name
+            lambda: [t for t, cw in companies.items() if len(uw) == 1 and len(uw[0]) >= 5 and cw
+                     and cw[0].startswith(uw[0])],
+        ]
+        hits = []
+        for rule in rules:
+            hits = rule()
+            if hits:
+                break
         # one company (or its share classes, e.g. GOOGL/GOOG); ambiguous -> skip rather than guess
         if hits and len({tuple(companies[t]) for t in hits}) == 1:
             if unmatched is not None:
