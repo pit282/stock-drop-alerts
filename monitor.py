@@ -313,9 +313,14 @@ def check_once(state):
         print("Waiting for a market to open" if opens_later else "US and UK markets closed for the day")
         if os.environ.get("MANUAL_RUN") == "1":  # a manual scan outside hours checks the company lists
             print("Checking the company lists instead:")
+            everyone = {}
             for index in config.INDEXES:
                 got = get_index(index, state) if index in INDEXES else {}
+                everyone.update(got)
                 print(f"  {index}: {len(got)} companies, e.g. {', '.join(list(got)[:5])}")
+            if not UP and config.SHORT_ALERTS:
+                state.get("t212_shorts", {}).pop("logged", None)
+                shorts.short_products(state, everyone)
         return "later" if opens_later else "closed"
     names, prices, today_of, market_of = {}, {}, {}, {}
     for index in config.INDEXES:
