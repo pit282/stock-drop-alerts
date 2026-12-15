@@ -23,6 +23,9 @@ CHECK_EVERY_MINUTES = 5   # how often each run re-checks prices
 # Drops in stocks that have a short/inverse product on Trading 212 get their own,
 # louder notification naming the product. Needs the T212_API_KEY secret (read-only key).
 SHORT_ALERTS = True
+# Also watch companies outside the indexes that have a short product on T212 (e.g. Ferrari,
+# ASML, Alibaba), so their drops get a SHORTABLE alert too. Drop monitor only.
+WATCH_ALL_SHORTABLE = True
 
 MAX_LINES_PER_NOTIFICATION = 25   # stops one market-wide sell-off from sending a giant message
 

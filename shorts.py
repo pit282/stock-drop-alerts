@@ -23,13 +23,15 @@ NOT_A_SHORT = re.compile(r"short[- ]?(term|dated|duration|maturity)|treasur|\bbo
 NOT_A_COMPANY = re.compile(r"\b(nasdaq|s ?and ?p|s&p|ftse|dax|stoxx|euro|msci|russell|dow|nikkei|"
                            r"gold|silver|oil|brent|wti|gas|copper|platinum|palladium|commodit\w*|"
                            r"bitcoin|btc|ether\w*|crypto\w*|dollar|usd|gbp|eur|yen|jpy|china|india|"
-                           r"japan|emerging|semiconductors?|banks|tech|index|vix|volatility)\b", re.I)
+                           r"japan|emerging|semiconductors?|banks|tech|index|vix|volatility|taiwan|korea|uranium|nickel|"
+                           r"metals?|financials|innovation|artificial|faang|magnificent|memory|long|"
+                           r"ultrapro|amundi|xtrackers|cac|bund|btp|contango|income|qqq)\b", re.I)
 JUNK = re.compile(r"\b(leverage shares|graniteshares|wisdomtree|boost|direxion|proshares|tradr|"
                   r"etp|etc|etn|etf|ucits|daily|leveraged|tracker|securities|acc|dist|usd|gbp|eur|"
                   r"short|inverse|bear|x)\b|[-+]?\d+(\.\d+)?x\b|\(.*?\)", re.I)
 # Brand names that differ from the listed company name (None = never match)
 ALIASES = {"disney": "walt disney", "google": "alphabet", "facebook": "meta platforms",
-           "square": None, "jd com": None}
+           "square": "block", "microstrategy": "strategy", "spacex": None}
 STOP = {"inc", "corp", "corporation", "co", "company", "plc", "ltd", "limited", "holdings", "holding",
         "group", "class", "the", "sa", "nv", "se", "ag", "a", "b", "c", "and"}
 
@@ -50,7 +52,7 @@ def underlying_of(product_name):
     return " ".join(words)
 
 
-def match(products, names, unmatched=None):
+def match(products, names, unmatched=None, found_names=None):
     """products: [{name, ticker, short_name}], names: {yahoo_ticker: company name}
     -> {yahoo_ticker: [product, ...]}"""
     companies = {t: _norm(n) for t, n in names.items()}
@@ -88,6 +90,8 @@ def match(products, names, unmatched=None):
             if unmatched is not None:
                 unmatched.discard(original)
             for t in hits:
+                if found_names is not None:
+                    found_names[t] = names[t]
                 if all(q["name"] != p["name"] for q in out.get(t, [])):  # same product in GBP/USD/EUR
                     out.setdefault(t, []).append(p)
     return out
@@ -112,8 +116,59 @@ def _fetch_instruments():
     return None
 
 
+def yahoo_ticker(t212_ticker):
+    """T212 'AAPL_US_EQ' -> 'AAPL', 'BARCl_EQ' -> 'BARC.L'; None for other exchanges."""
+    if t212_ticker.endswith("_US_EQ"):
+        return t212_ticker[:-6].replace(".", "-")
+    if t212_ticker.endswith("l_EQ"):
+        return t212_ticker[:-4].replace(".", "-") + ".L"
+    return None
+
+
+def find_companies(products, raw):
+    """For every single-company short product, find that company's own shares on T212
+    (US or London listing) -> {yahoo_ticker: name}. Lets the monitor watch companies
+    outside the four indexes, e.g. Ferrari, ASML, Alibaba."""
+    stocks = {}
+    for i in raw:
+        y = yahoo_ticker(i.get("ticker", ""))
+        if y and i.get("type", "STOCK") == "STOCK" and not SHORT_RE.search(i.get("name", "")):
+            stocks.setdefault(y, i.get("name", ""))
+    found = {}
+    match(products, stocks, found_names=found)
+    # prefer the US listing when a company matched on both exchanges
+    by_name = {}
+    for y, n in found.items():
+        by_name.setdefault(" ".join(_norm(n)), []).append(y)
+    return {min(ys, key=lambda y: y.endswith(".L")): found[min(ys, key=lambda y: y.endswith(".L"))]
+            for ys in by_name.values()}
+
+
+def extra_companies(state):
+    """Companies with a T212 short product, found on the last refresh: {yahoo_ticker: name}."""
+    return state.get("t212_shorts", {}).get("extras", {})
+
+
 def short_products(state, names, verbose=False):
     """{yahoo_ticker: [products]} for the monitored companies; refreshed once a day."""
+    refresh(state)
+    cache = state["t212_shorts"]
+    today = datetime.now(timezone.utc).date().isoformat()
+    unmatched = set() if verbose else None
+    found = match(cache.get("products", []), names, unmatched)
+    if cache.get("logged") != today:
+        cache["logged"] = today
+        print(f"Short products on Trading 212 for {len(found)} monitored companies:")
+        for t, ps in sorted(found.items()):
+            print(f"  {t}: " + "; ".join(p["name"] for p in ps))
+        if verbose:
+            print(f"Single-company shorts not matched to a monitored company ({len(unmatched)}): "
+                  + ", ".join(sorted(unmatched)))
+    return found
+
+
+def refresh(state):
+    """Download Trading 212's instrument list once a day (retrying at most hourly)."""
     cache = state.setdefault("t212_shorts", {})
     today = datetime.now(timezone.utc).date().isoformat()
     now = datetime.now(timezone.utc).timestamp()
@@ -127,23 +182,14 @@ def short_products(state, names, verbose=False):
             products = [{"name": i.get("name", ""), "ticker": i.get("ticker", ""),
                          "short_name": i.get("shortName", "")} for i in raw
                         if SHORT_RE.search(i.get("name", ""))]
-            cache.update(date=today, products=products)
-            print(f"Trading 212: {len(raw)} instruments, {len(products)} look short/inverse")
+            extras = find_companies(products, raw)
+            cache.update(date=today, products=products, extras=extras)
+            print(f"Trading 212: {len(raw)} instruments, {len(products)} look short/inverse, "
+                  f"{len(extras)} companies with a short product found on T212")
         else:
             cache["failed_at"] = now
             if not os.environ.get("T212_API_KEY"):
                 print("No T212_API_KEY secret, so no SHORTABLE alerts (normal drop alerts still work)")
-    unmatched = set() if verbose else None
-    found = match(cache.get("products", []), names, unmatched)
-    if cache.get("logged") != today:
-        cache["logged"] = today
-        print(f"Short products on Trading 212 for {len(found)} monitored companies:")
-        for t, ps in sorted(found.items()):
-            print(f"  {t}: " + "; ".join(p["name"] for p in ps))
-        if verbose:
-            print(f"Single-company shorts not matched to a monitored company ({len(unmatched)}): "
-                  + ", ".join(sorted(unmatched)))
-    return found
 
 
 def describe(products, limit=3):
