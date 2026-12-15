@@ -7,6 +7,8 @@ on:
     # Hourly starts from 07:00 to 21:00 UTC make sure one is always going during
     # UK (08:00-16:30 London) and US (09:30-16:00 New York) hours.
     - cron: "7 7-21 * * 1-5"
+    # GitHub often skips the early hourly starts, so try every 15 min before the UK open too
+    - cron: "22,37,52 7-8 * * 1-5"
   workflow_dispatch:      # lets you click "Run workflow" to test it
     inputs:
       send_test:
